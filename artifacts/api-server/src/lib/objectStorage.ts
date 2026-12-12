@@ -12,6 +12,7 @@ import {
 } from './objectAcl';
 
 const REPLIT_SIDECAR_ENDPOINT = 'http://127.0.0.1:1106';
+const isReplitEnv = Boolean(process.env.REPL_ID);
 
 export const objectStorageClient = new Storage({
   credentials: {
@@ -30,7 +31,15 @@ export const objectStorageClient = new Storage({
   },
   projectId: '',
 });
-const appStorageClient = new Client();
+
+const appStorageClient = isReplitEnv ? new Client() : null;
+
+function getStorageClient(): Client {
+  if (!appStorageClient) {
+    throw new Error('Replit Object Storage is not available in this environment.');
+  }
+  return appStorageClient;
+}
 
 export class ObjectNotFoundError extends Error {
   constructor() {
@@ -74,6 +83,8 @@ export class ObjectStorageService {
   }
 
   async searchPublicObject(filePath: string): Promise<File | null> {
+    if (!isReplitEnv) return null;
+
     for (const searchPath of this.getPublicObjectSearchPaths()) {
       const fullPath = `${searchPath}/${filePath}`;
 
@@ -114,6 +125,10 @@ export class ObjectStorageService {
   }
 
   async getObjectEntityFile(objectPath: string): Promise<File> {
+    if (!isReplitEnv) {
+      throw new ObjectNotFoundError();
+    }
+
     if (!objectPath.startsWith('/objects/')) {
       throw new ObjectNotFoundError();
     }
@@ -152,8 +167,9 @@ export class ObjectStorageService {
   }
 
   async downloadObjectEntityBuffer(objectPath: string): Promise<Buffer> {
+    const client = getStorageClient();
     const objectName = this.getPrivateObjectName(objectPath);
-    const result = await appStorageClient.downloadAsBytes(objectName);
+    const result = await client.downloadAsBytes(objectName);
     if (!result.ok) {
       if (result.error.statusCode === 404) {
         throw new ObjectNotFoundError();
@@ -224,6 +240,10 @@ export class ObjectStorageService {
     size: number;
     updatedAt: string;
   }>> {
+    if (!isReplitEnv || !appStorageClient) {
+      return [];
+    }
+
     const paths = this.getPublicObjectSearchPaths();
     const firstPath = paths[0];
     const fullPrefix = `${firstPath}/${folder}/`;
@@ -255,17 +275,15 @@ export class ObjectStorageService {
     buffer: Buffer,
     contentType: string,
   ): Promise<string> {
+    const client = getStorageClient();
     const paths = this.getPublicObjectSearchPaths();
     const fullPath = `${paths[0]}/${folder}/${filename}`;
     const { objectName } = parseObjectPath(fullPath);
-    const result = await appStorageClient.uploadFromBytes(objectName, buffer);
+    const result = await client.uploadFromBytes(objectName, buffer);
     if (!result.ok) {
       throw new Error(result.error.message);
     }
 
-    // Keep the existing GCS file metadata useful to callers that stream
-    // through the low-level client. The SDK remains the source of truth for
-    // the object write itself.
     try {
       const { bucketName } = parseObjectPath(fullPath);
       await objectStorageClient.bucket(bucketName).file(objectName).setMetadata({ contentType });
@@ -280,6 +298,10 @@ export class ObjectStorageService {
    * Download a public object file given its sub-path (e.g. "photos/foo.jpg").
    */
   async getPublicObjectFile(subPath: string): Promise<File> {
+    if (!isReplitEnv) {
+      throw new ObjectNotFoundError();
+    }
+
     const paths = this.getPublicObjectSearchPaths();
     for (const searchPath of paths) {
       const fullPath = `${searchPath}/${subPath}`;
@@ -293,10 +315,11 @@ export class ObjectStorageService {
   }
 
   async downloadPublicObjectBuffer(subPath: string): Promise<Buffer> {
+    const client = getStorageClient();
     for (const searchPath of this.getPublicObjectSearchPaths()) {
       const fullPath = `${searchPath}/${subPath}`;
       const { objectName } = parseObjectPath(fullPath);
-      const result = await appStorageClient.downloadAsBytes(objectName);
+      const result = await client.downloadAsBytes(objectName);
       if (result.ok) {
         return Buffer.from(result.value[0]);
       }
@@ -315,11 +338,12 @@ export class ObjectStorageService {
     buffer: Buffer,
     contentType: string,
   ): Promise<string> {
+    const client = getStorageClient();
     const privateObjectDir = this.getPrivateObjectDir();
     const objectId = randomUUID();
     const fullPath = `${privateObjectDir}/uploads/${objectId}`;
     const { objectName } = parseObjectPath(fullPath);
-    const result = await appStorageClient.uploadFromBytes(objectName, buffer);
+    const result = await client.uploadFromBytes(objectName, buffer);
     if (!result.ok) {
       throw new Error(result.error.message);
     }
@@ -332,6 +356,10 @@ export class ObjectStorageService {
    * Silently ignores if the object does not exist.
    */
   async deleteObjectEntity(objectPath: string): Promise<void> {
+    if (!isReplitEnv || !appStorageClient) {
+      return;
+    }
+
     try {
       const objectName = this.getPrivateObjectName(objectPath);
       await appStorageClient.delete(objectName, { ignoreNotFound: true });
