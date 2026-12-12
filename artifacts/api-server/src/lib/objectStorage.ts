@@ -2,7 +2,8 @@ import { randomUUID } from 'crypto';
 import { Readable } from 'stream';
 import { File, Storage } from '@google-cloud/storage';
 import { Client } from '@replit/object-storage';
-import pg from 'pg';
+import { db } from '@workspace/db';
+import { sql } from 'drizzle-orm';
 
 import {
   canAccessObject,
@@ -14,14 +15,6 @@ import {
 
 const REPLIT_SIDECAR_ENDPOINT = 'http://127.0.0.1:1106';
 const isReplitEnv = Boolean(process.env.REPL_ID);
-
-const dbUrl = process.env.DATABASE_URL || '';
-const pgPool = dbUrl
-  ? new pg.Pool({
-      connectionString: dbUrl,
-      ssl: { rejectUnauthorized: false },
-    })
-  : null;
 
 export const objectStorageClient = new Storage({
   credentials: {
@@ -44,8 +37,7 @@ export const objectStorageClient = new Storage({
 const appStorageClient = isReplitEnv ? new Client() : null;
 
 async function ensureStorageTable(): Promise<void> {
-  if (!pgPool) throw new Error('DATABASE_URL chưa được cấu hình.');
-  await pgPool.query(`
+  await db.execute(sql`
     CREATE TABLE IF NOT EXISTS app_storage_files (
       object_path TEXT PRIMARY KEY,
       content_base64 TEXT NOT NULL,
@@ -59,34 +51,35 @@ async function ensureStorageTable(): Promise<void> {
 async function neonSaveFile(objectPath: string, buffer: Buffer, contentType: string): Promise<void> {
   await ensureStorageTable();
   const base64 = buffer.toString('base64');
-  await pgPool!.query(
-    `INSERT INTO app_storage_files (object_path, content_base64, content_type, size_bytes, updated_at)
-     VALUES ($1, $2, $3, $4, NOW())
-     ON CONFLICT (object_path)
-     DO UPDATE SET content_base64 = EXCLUDED.content_base64,
-                   content_type = EXCLUDED.content_type,
-                   size_bytes = EXCLUDED.size_bytes,
-                   updated_at = NOW()`,
-    [objectPath, base64, contentType || 'application/octet-stream', buffer.length],
-  );
+  const safeType = contentType || 'application/octet-stream';
+  await db.execute(sql`
+    INSERT INTO app_storage_files (object_path, content_base64, content_type, size_bytes, updated_at)
+    VALUES (${objectPath}, ${base64}, ${safeType}, ${buffer.length}, NOW())
+    ON CONFLICT (object_path)
+    DO UPDATE SET content_base64 = EXCLUDED.content_base64,
+                  content_type = EXCLUDED.content_type,
+                  size_bytes = EXCLUDED.size_bytes,
+                  updated_at = NOW()
+  `);
 }
 
 async function neonReadFile(objectPath: string): Promise<Buffer> {
   await ensureStorageTable();
-  const res = await pgPool!.query(
-    `SELECT content_base64 FROM app_storage_files WHERE object_path = $1 LIMIT 1`,
-    [objectPath],
-  );
-  if (res.rows.length === 0) {
+  const res = await db.execute(sql`
+    SELECT content_base64 FROM app_storage_files WHERE object_path = ${objectPath} LIMIT 1
+  `);
+  const rows = (res as any).rows || res;
+  if (!rows || rows.length === 0) {
     throw new ObjectNotFoundError();
   }
-  return Buffer.from(res.rows[0].content_base64, 'base64');
+  return Buffer.from(rows[0].content_base64, 'base64');
 }
 
 async function neonDeleteFile(objectPath: string): Promise<void> {
-  if (!pgPool) return;
   await ensureStorageTable();
-  await pgPool.query(`DELETE FROM app_storage_files WHERE object_path = $1`, [objectPath]);
+  await db.execute(sql`
+    DELETE FROM app_storage_files WHERE object_path = ${objectPath}
+  `);
 }
 
 export class ObjectNotFoundError extends Error {
@@ -172,16 +165,7 @@ export class ObjectStorageService {
   }
 
   async downloadObjectEntityBuffer(objectPath: string): Promise<Buffer> {
-    if (pgPool) {
-      return await neonReadFile(objectPath);
-    }
-    const objectName = this.getPrivateObjectName(objectPath);
-    const result = await appStorageClient!.downloadAsBytes(objectName);
-    if (!result.ok) {
-      if (result.error.statusCode === 404) throw new ObjectNotFoundError();
-      throw new Error(result.error.message);
-    }
-    return Buffer.from(result.value[0]);
+    return await neonReadFile(objectPath);
   }
 
   normalizeObjectEntityPath(rawPath: string): string {
@@ -197,9 +181,6 @@ export class ObjectStorageService {
 
   async trySetObjectEntityAclPolicy(rawPath: string, aclPolicy: ObjectAclPolicy): Promise<string> {
     const normalizedPath = this.normalizeObjectEntityPath(rawPath);
-    if (!normalizedPath.startsWith('/') || pgPool) return normalizedPath;
-    const objectFile = await this.getObjectEntityFile(normalizedPath);
-    await setObjectAclPolicy(objectFile, aclPolicy);
     return normalizedPath;
   }
 
@@ -225,21 +206,20 @@ export class ObjectStorageService {
     size: number;
     updatedAt: string;
   }>> {
-    if (pgPool) {
-      await ensureStorageTable();
-      const prefix = `/public-objects/${folder}/`;
-      const res = await pgPool.query(
-        `SELECT object_path, size_bytes, updated_at FROM app_storage_files WHERE object_path LIKE $1 ORDER BY updated_at DESC`,
-        [`${prefix}%`],
-      );
-      return res.rows.map((row) => ({
-        name: row.object_path.slice(prefix.length),
-        objectPath: row.object_path,
-        size: Number(row.size_bytes) || 0,
-        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : '',
-      }));
-    }
-    return [];
+    await ensureStorageTable();
+    const prefix = `/public-objects/${folder}/`;
+    const res = await db.execute(sql`
+      SELECT object_path, size_bytes, updated_at FROM app_storage_files
+      WHERE object_path LIKE ${prefix + '%'}
+      ORDER BY updated_at DESC
+    `);
+    const rows = (res as any).rows || res;
+    return (rows || []).map((row: any) => ({
+      name: String(row.object_path).slice(prefix.length),
+      objectPath: row.object_path,
+      size: Number(row.size_bytes) || 0,
+      updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : '',
+    }));
   }
 
   async uploadPublicObjectBuffer(
@@ -249,11 +229,8 @@ export class ObjectStorageService {
     contentType: string,
   ): Promise<string> {
     const objectPath = `/public-objects/${folder}/${filename}`;
-    if (pgPool) {
-      await neonSaveFile(objectPath, buffer, contentType);
-      return objectPath;
-    }
-    throw new Error('Storage chưa sẵn sàng.');
+    await neonSaveFile(objectPath, buffer, contentType);
+    return objectPath;
   }
 
   async getPublicObjectFile(subPath: string): Promise<File> {
@@ -261,26 +238,18 @@ export class ObjectStorageService {
   }
 
   async downloadPublicObjectBuffer(subPath: string): Promise<Buffer> {
-    if (pgPool) {
-      return await neonReadFile(`/public-objects/${subPath}`);
-    }
-    throw new ObjectNotFoundError();
+    return await neonReadFile(`/public-objects/${subPath}`);
   }
 
   async uploadObjectEntityBuffer(buffer: Buffer, contentType: string): Promise<string> {
     const objectId = randomUUID();
     const objectPath = `/objects/uploads/${objectId}`;
-    if (pgPool) {
-      await neonSaveFile(objectPath, buffer, contentType);
-      return objectPath;
-    }
-    throw new Error('Storage chưa sẵn sàng.');
+    await neonSaveFile(objectPath, buffer, contentType);
+    return objectPath;
   }
 
   async deleteObjectEntity(objectPath: string): Promise<void> {
-    if (pgPool) {
-      await neonDeleteFile(objectPath);
-    }
+    await neonDeleteFile(objectPath);
   }
 }
 
